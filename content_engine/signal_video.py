@@ -27,10 +27,6 @@ WITH latest_signal AS (
     WHERE configuration_id = %(configuration_id)s
       AND signal_frequency = %(signal_frequency)s
 ),
-latest_market AS (
-    SELECT MAX(trade_date) AS market_data_as_of
-    FROM analytics.quant_features
-)
 SELECT
     s.signal_date,
     s.execution_date,
@@ -46,7 +42,7 @@ SELECT
     s.current_weight,
     s.current_composite_score,
     s.signal,
-    m.market_data_as_of,
+    q.trade_date AS market_data_as_of,
     q.adjusted_close,
     q.return_20d,
     q.return_60d,
@@ -62,10 +58,13 @@ SELECT
     q.atr_percent_14d
 FROM analytics.strategy_signals_v2 s
 JOIN latest_signal ls ON s.signal_date = ls.signal_date
-LEFT JOIN analytics.quant_features q
-       ON q.trade_date = s.signal_date
-      AND q.security_id = s.security_id
-CROSS JOIN latest_market m
+LEFT JOIN LATERAL (
+    SELECT *
+    FROM analytics.quant_features qf
+    WHERE qf.security_id = s.security_id
+    ORDER BY qf.trade_date DESC
+    LIMIT 1
+) q ON TRUE
 WHERE s.configuration_id = %(configuration_id)s
   AND s.signal_frequency = %(signal_frequency)s
   AND s.signal IN ('BUY', 'SELL', 'HOLD')
@@ -173,7 +172,7 @@ def build_script(row: dict[str, Any]) -> str:
     )
     market_as_of = row.get("market_data_as_of")
     market_text = (
-        f"Market feature data is available through {market_as_of}. "
+        f"The latest available technical indicators for this stock are through {market_as_of}. "
         if market_as_of else ""
     )
 
