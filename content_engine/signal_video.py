@@ -27,6 +27,10 @@ WITH latest_signal AS (
     WHERE configuration_id = %(configuration_id)s
       AND signal_frequency = %(signal_frequency)s
 ),
+latest_market AS (
+    SELECT MAX(trade_date) AS latest_market_data_date
+    FROM analytics.quant_features
+)
 SELECT
     s.signal_date,
     s.execution_date,
@@ -43,6 +47,7 @@ SELECT
     s.current_composite_score,
     s.signal,
     q.trade_date AS market_data_as_of,
+    lm.latest_market_data_date,
     q.adjusted_close,
     q.return_20d,
     q.return_60d,
@@ -65,6 +70,7 @@ LEFT JOIN LATERAL (
     ORDER BY qf.trade_date DESC
     LIMIT 1
 ) q ON TRUE
+CROSS JOIN latest_market lm
 WHERE s.configuration_id = %(configuration_id)s
   AND s.signal_frequency = %(signal_frequency)s
   AND s.signal IN ('BUY', 'SELL', 'HOLD')
@@ -248,7 +254,21 @@ def main() -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
 
         manifest = []
+        skipped_stale = 0
         for row in rows:
+            if (
+                row.get("market_data_as_of") is None
+                or row.get("latest_market_data_date") is None
+                or row["market_data_as_of"] != row["latest_market_data_date"]
+            ):
+                skipped_stale += 1
+                print(
+                    f"Skipping {row['symbol']}: latest symbol data "
+                    f"{row.get('market_data_as_of')} does not match "
+                    f"platform data date {row.get('latest_market_data_date')}."
+                )
+                continue
+
             script = build_script(row)
             metrics = metric_summary(row)
             slug = "".join(ch.lower() if ch.isalnum() else "-" for ch in row["symbol"]).strip("-")
@@ -280,7 +300,7 @@ def main() -> int:
         (output_dir / "manifest.json").write_text(
             json.dumps(manifest, indent=2, default=str), encoding="utf-8"
         )
-        print(f"Created {len(manifest)} script(s) in {output_dir}")
+        print(f"Created {len(manifest)} script(s) in {output_dir}; skipped {skipped_stale} stale/missing-data signal(s).")
         print("These are scripts only; video rendering and publishing require separate approval steps.")
     return 0
 
