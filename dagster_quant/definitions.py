@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -56,6 +57,32 @@ def run_dbt() -> str:
     return result.stdout
 
 
+def run_signal_video_scripts() -> str:
+    configuration_id = os.getenv("SIGNAL_VIDEO_CONFIGURATION_ID", "2")
+    frequency = os.getenv("SIGNAL_VIDEO_FREQUENCY", "WEEKLY")
+    result = subprocess.run(
+        [
+            "python",
+            str(PROJECT_ROOT / "content_engine" / "signal_video.py"),
+            "--configuration-id",
+            configuration_id,
+            "--frequency",
+            frequency,
+        ],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Signal video script generation failed:\n\n"
+            + result.stdout
+            + "\n"
+            + result.stderr
+        )
+    return result.stdout
+
+
 @dg.asset
 def yahoo_market_data():
     return run_script("yahoo_market_data.py")
@@ -85,6 +112,13 @@ def postgres_trading_calendar():
 def dbt_v2_performance_build():
     return run_dbt()
 
+
+@dg.asset(deps=[dbt_v2_performance_build])
+def signal_video_scripts():
+    """Create daily content scripts from the latest existing strategy signal batch."""
+    return run_signal_video_scripts()
+
+
 daily_quant_pipeline = dg.ScheduleDefinition(
     name="daily_quant_pipeline",
     cron_schedule="30 15 * * 1-5",
@@ -97,6 +131,7 @@ defs = dg.Definitions(
         postgres_market_prices,
         postgres_trading_calendar,
         dbt_v2_performance_build,
+        signal_video_scripts,
     ],
     schedules=[daily_quant_pipeline],
 )
