@@ -16,7 +16,7 @@ The current dbt model `analytics.strategy_signals_v2` is the source of truth. It
 - current composite score
 - BUY / SELL / HOLD classification
 
-The explanation layer joins `analytics.quant_features` for momentum returns, price-vs-moving-average, volatility and 252-day drawdown. The V2 factor model is a cross-sectional relative scoring model; its composite score is not a probability or price target.
+The explanation layer joins the latest available row per stock from `analytics.quant_features` for momentum returns, price-vs-moving-average, volatility, RSI and 252-day drawdown. The script keeps the original signal date separate from the latest technical-data date. It skips a stock if its latest feature date does not match the platform's latest feature date. The V2 factor model is a cross-sectional relative scoring model; its composite score is not a probability or price target.
 
 ## Important signal semantics
 
@@ -40,9 +40,9 @@ The explanation layer joins `analytics.quant_features` for momentum returns, pri
 1. Apply `sql/11_create_signal_video_engine.sql` once to the existing `quant_platform` database.
 2. Install video dependencies in the project virtual environment:
    `pip install -r content_engine/requirements-video.txt`
-3. Install FFmpeg using the operating system package manager and confirm `ffmpeg -version`.
+3. Install FFmpeg and FFprobe using the operating system package manager; confirm `ffmpeg -version` and `ffprobe -version`. The Edge TTS voice generation step requires internet access.
 4. Ensure the existing daily market-data + dbt build has completed successfully.
-5. Set `SIGNAL_VIDEO_CONFIGURATION_ID=2` and `SIGNAL_VIDEO_FREQUENCY=WEEKLY` in `.env` (or pass CLI arguments).
+5. Set `SIGNAL_VIDEO_CONFIGURATION_ID=2` and `SIGNAL_VIDEO_FREQUENCY=WEEKLY` in `.env` (or pass CLI arguments). The default configuration ID reflects the repository's documented V2 baseline; verify it against your local database before the first run. Override it if your current validated configuration differs.
 
 ## Run
 
@@ -64,7 +64,7 @@ Render one JSON script:
 python content_engine/render_video.py artifacts/signal_videos/YYYY-MM-DD/YYYY-MM-DD_SYMBOL_buy.json
 ```
 
-The renderer writes an MP4 beside the JSON file unless `--output` is supplied.
+The renderer writes an MP4 beside the JSON file unless `--output` is supplied. Narration duration is used to time the slides so the voiceover is not cut short.
 
 ## Human approval and publishing
 
@@ -73,7 +73,7 @@ MVP stops at local MP4 creation. YouTube upload is intentionally not automated y
 ## Current limitations / next integration steps
 
 - The job currently reads the latest available signal date for the selected configuration and frequency. It does not create a new daily signal.
-- The video pipeline is a standalone CLI at this stage; wire it into Dagster only after the SQL migration and local smoke tests pass.
+- Dagster now includes a `signal_video_scripts` asset dependent on the dbt signal build. It generates scripts and a manifest daily under the existing `daily_quant_pipeline` schedule after the dbt asset. Rendering remains a manual CLI step until the local smoke test confirms FFmpeg/FFprobe and TTS dependencies are available.
 - The Streamlit approval queue and YouTube API publishing are later phases.
-- A later enhancement should include factor-group score contributions and explicit stale-data thresholds.
+- A later enhancement should include factor-group score contributions and an explicit market-calendar-based stale-data threshold. The current freshness guard requires each selected stock's latest feature date to equal the platform's latest feature date.
 - No broker API or order execution is part of this MVP.
