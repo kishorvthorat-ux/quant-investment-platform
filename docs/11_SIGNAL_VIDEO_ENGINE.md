@@ -42,7 +42,7 @@ The explanation layer joins the latest available row per stock from `analytics.q
    `pip install -r content_engine/requirements-video.txt`
 3. Install FFmpeg and FFprobe using the operating system package manager; confirm `ffmpeg -version` and `ffprobe -version`. The Edge TTS voice generation step requires internet access.
 4. Ensure the existing daily market-data + dbt build has completed successfully.
-5. Set `SIGNAL_VIDEO_CONFIGURATION_ID=2` and `SIGNAL_VIDEO_FREQUENCY=WEEKLY` in `.env` (or pass CLI arguments). The default configuration ID reflects the repository's documented V2 baseline; verify it against your local database before the first run. Override it if your current validated configuration differs.
+5. Set `SIGNAL_VIDEO_CONFIGURATION_ID=2` and `SIGNAL_VIDEO_FREQUENCY=WEEKLY` in `.env`. The Dagster feature flag `ENABLE_SIGNAL_VIDEO_SCRIPTS` defaults to `false` so the existing daily pipeline is not disrupted before setup. Keep it false until the migration and a manual run have succeeded.
 
 ## Run
 
@@ -52,7 +52,7 @@ Generate scripts and persist jobs:
 python content_engine/signal_video.py --configuration-id 2 --frequency WEEKLY
 ```
 
-Generate scripts without database writes:
+First-run smoke test (reads the live signal/feature tables but does not write job rows):
 
 ```bash
 python content_engine/signal_video.py --configuration-id 2 --frequency WEEKLY --no-db-write
@@ -66,6 +66,8 @@ python content_engine/render_video.py artifacts/signal_videos/YYYY-MM-DD/YYYY-MM
 
 The renderer writes an MP4 beside the JSON file unless `--output` is supplied. Narration duration is used to time the slides so the voiceover is not cut short.
 
+After the manual script-generation and render smoke tests succeed, and after confirming that the content schema migration is installed, enable the Dagster asset by setting `ENABLE_SIGNAL_VIDEO_SCRIPTS=true` in the same environment used by Dagster. The configured defaults are configuration ID 2 and WEEKLY frequency. Leave the feature flag false if the database migration has not been applied.
+
 ## Human approval and publishing
 
 MVP stops at local MP4 creation. YouTube upload is intentionally not automated yet. Review the signal date, execution date, market-data date, script accuracy, audio, chart/metrics and disclaimer before publishing. Do not describe a backtest as live performance.
@@ -74,6 +76,7 @@ MVP stops at local MP4 creation. YouTube upload is intentionally not automated y
 
 - The job currently reads the latest available signal date for the selected configuration and frequency. It does not create a new daily signal.
 - Dagster now includes a `signal_video_scripts` asset dependent on the dbt signal build. It generates scripts and a manifest daily under the existing `daily_quant_pipeline` schedule after the dbt asset. Rendering remains a manual CLI step until the local smoke test confirms FFmpeg/FFprobe and TTS dependencies are available.
-- The Streamlit approval queue and YouTube API publishing are later phases.
+- Automated MP4 rendering inside Dagster, the Streamlit approval queue and YouTube API publishing are later phases.
+- Unit tests cover BUY/SELL/HOLD script semantics and missing metrics. GitHub Actions is configured to run these tests on branch pushes and pull requests; confirm the workflow result in GitHub before merging.
 - A later enhancement should include factor-group score contributions and an explicit market-calendar-based stale-data threshold. The current freshness guard requires each selected stock's latest feature date to equal the platform's latest feature date.
 - No broker API or order execution is part of this MVP.
