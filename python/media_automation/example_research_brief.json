@@ -1,0 +1,11 @@
+{
+  "topic": "How a momentum strategy is evaluated",
+  "as_of_date": "YYYY-MM-DD",
+  "data_source": "Name the verified database table, dataset or report",
+  "summary": "Replace this text with a reviewed description of the actual research question, universe, rebalance frequency and evaluation period.",
+  "metrics": {},
+  "limitations": [
+    "Do not publish until the research owner verifies the data and methodology.",
+    "A backtest is not live performance and does not guarantee future results."
+  ]
+}
