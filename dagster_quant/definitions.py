@@ -58,6 +58,13 @@ def run_dbt() -> str:
 
 
 def run_signal_video_scripts() -> str:
+    enabled = os.getenv("ENABLE_SIGNAL_VIDEO_SCRIPTS", "false").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        return (
+            "Signal video generation is disabled. Apply the content schema migration, "
+            "complete the local smoke test, then set ENABLE_SIGNAL_VIDEO_SCRIPTS=true."
+        )
+
     configuration_id = os.getenv("SIGNAL_VIDEO_CONFIGURATION_ID", "2")
     frequency = os.getenv("SIGNAL_VIDEO_FREQUENCY", "WEEKLY")
     result = subprocess.run(
