@@ -33,6 +33,10 @@ def json_value(value: Any) -> Any:
     return value
 
 
+def is_stock_fresh(row: dict[str, Any], latest_market_date: date | None) -> bool:
+    return bool(latest_market_date and row.get("market_data_as_of") == latest_market_date)
+
+
 def sort_bucket(rows: list[dict[str, Any]], signal: str) -> list[dict[str, Any]]:
     if signal == "SELL":
         return sorted(rows, key=lambda r: (
@@ -134,6 +138,7 @@ def main() -> int:
                 "signal_date": json_value(row["signal_date"]),
                 "execution_date": json_value(row.get("execution_date")),
                 "market_data_as_of": json_value(row.get("market_data_as_of")),
+                "data_fresh": is_stock_fresh(row, market_date),
                 "current_rank": row.get("current_rank"),
                 "previous_rank": row.get("previous_rank"),
                 "composite_score": as_float(row.get("current_composite_score")),
@@ -143,9 +148,13 @@ def main() -> int:
             }
             buckets[row["signal"]].append(item)
 
-        for signal in buckets:
-            buckets[signal] = sort_bucket(buckets[signal], signal)
-
+        total_buckets = {signal: sort_bucket(bucket, signal) for signal, bucket in buckets.items()}
+        # Keep the complete model universe in the CSV, but only surface stocks whose
+        # feature row matches the platform's latest market-data date in video highlights.
+        buckets = {
+            signal: sort_bucket([item for item in total_buckets[signal] if item["data_fresh"]], signal)
+            for signal in total_buckets
+        }
         highlights = {
             signal: bucket[:args.highlights_per_bucket]
             for signal, bucket in buckets.items()
@@ -185,9 +194,12 @@ def main() -> int:
         "signal_date": json_value(signal_date),
         "market_data_as_of": json_value(market_date),
         "freshness": freshness,
-        "universe_count": sum(len(v) for v in buckets.values()),
+        "universe_count": sum(len(v) for v in total_buckets.values()),
+        "fresh_universe_count": sum(len(v) for v in buckets.values()),
         "counts": {k: len(v) for k, v in buckets.items()},
-        "stocks": [item for signal in ("BUY", "HOLD", "SELL") for item in buckets[signal]],
+        "total_counts": {k: len(v) for k, v in total_buckets.items()},
+        "stale_stock_count": sum(1 for group in total_buckets.values() for item in group if not item["data_fresh"]),
+        "stocks": [item for signal in ("BUY", "HOLD", "SELL") for item in total_buckets[signal]],
         "highlights": highlights,
         "chart_history": chart_history,
         "narration": "",
@@ -213,8 +225,9 @@ def main() -> int:
 
     print(f"Weekly report: {json_path}")
     print(f"Complete stock list: {csv_path}")
-    print(f"Universe: {report['universe_count']} | BUY {report['counts']['BUY']} | "
-          f"HOLD {report['counts']['HOLD']} | SELL {report['counts']['SELL']}")
+    print(f"Model universe: {report['universe_count']} | Fresh for video: {report['fresh_universe_count']} | "
+          f"BUY {report['counts']['BUY']} | HOLD {report['counts']['HOLD']} | SELL {report['counts']['SELL']}")
+    print(f"Excluded from video due to stale per-stock features: {report['stale_stock_count']}")
     print(f"Signal date: {report['signal_date']} | Market data: {report['market_data_as_of']} | "
           f"Freshness: {freshness['status']}")
     if not freshness["is_fresh"]:
