@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import shutil
@@ -133,7 +134,32 @@ def chart_frame(path: Path, size, symbol, signal, series, progress, metrics):
 
 
 async def make_voice(text, path, voice):
-    await edge_tts.Communicate(text, voice).save(str(path))
+    delays = (2, 5, 10)
+    last_error = None
+
+    for attempt, delay in enumerate(delays, start=1):
+        try:
+            await edge_tts.Communicate(text, voice).save(str(path))
+
+            if not path.exists() or path.stat().st_size == 0:
+                raise RuntimeError("TTS returned without creating a valid audio file")
+
+            return
+
+        except Exception as exc:
+            last_error = exc
+            print(
+                f"TTS attempt {attempt}/{len(delays)} failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            if attempt < len(delays):
+                print(f"Retrying in {delay} seconds...")
+                await asyncio.sleep(delay)
+
+    raise RuntimeError(
+        f"TTS failed after {len(delays)} attempts"
+    ) from last_error
 
 
 def duration(path):
@@ -148,67 +174,351 @@ def run_ffmpeg(args):
 
 
 def render_format(report, output, work, size, voice, allow_stale):
-    if not report.get("freshness", {}).get("is_fresh") and not allow_stale:
-        raise SystemExit("Refusing to render stale/missing market data. Refresh the model data or pass --allow-stale for a clearly labelled test render.")
+    freshness = report.get("freshness", {})
+    stale_symbols = report.get("stale_transition_symbols", [])
+
+    if (not freshness.get("is_fresh") or stale_symbols) and not allow_stale:
+        details = (
+            f"Stale transition stock data: {', '.join(stale_symbols)}"
+            if stale_symbols else "Weekly market data is stale or missing."
+        )
+        raise SystemExit(
+            f"Refusing to render. {details} "
+            "Refresh the model data or pass --allow-stale for a test render."
+        )
+
+    required = (
+        "previous_portfolio",
+        "transitions",
+        "current_portfolio",
+        "transition_counts",
+        "narration",
+        "chart_history",
+    )
+    missing = [key for key in required if key not in report]
+    if missing:
+        raise SystemExit(f"Invalid weekly transition report. Missing fields: {missing}")
+
     w, h = size
     scenes = []
-    counts = report["counts"]
-    scenes.append(("text", "Weekly stock summary", "MODEL UNIVERSE",
-                   f"Signal date: {report['signal_date']}\nMarket data through: {report['market_data_as_of']}\n"
-                   f"Stocks covered: {report['universe_count']}\nBUY {counts['BUY']}  |  HOLD {counts['HOLD']}  |  SELL {counts['SELL']}"))
-    for signal, title, accent in (("BUY", "BUY opportunities", GREEN),
-                                  ("HOLD", "HOLD positions", BLUE),
-                                  ("SELL", "SELL signals", RED)):
-        scenes.append(("text", title, f"{counts[signal]} MODEL SIGNALS",
-                       "Ranked highlights from the existing weekly model. The classification is not recalculated by this video system."))
-        for item in report["highlights"].get(signal, []):
-            scenes.append(("chart", item, signal, accent))
-    scenes.append(("text", "Risk and methodology", "IMPORTANT",
-                   "Signals are produced by the existing weekly strategy. Technical indicators describe historical price behaviour. "
-                   "They are not guarantees, forecasts or personalised recommendations. Past performance does not guarantee future results."))
-    audio = work / f"voice_{w}x{h}.mp3"
-    asyncio.run(make_voice(report["narration"], audio, voice))
-    scene_seconds = duration(audio) / len(scenes) + 0.35
+    speech_segments = []
+
+    def portfolio_lines(items):
+        return "\n".join(
+            f"{item['symbol']}  |  {pct(item.get('current_weight'))} target weight"
+            for item in items
+        ) or "No portfolio positions found."
+
+    def speech_symbol(symbol):
+        pronunciation = {
+            "HAL": "H A L",
+            "SUNPHARMA": "Sun Pharma",
+            "CIPLA": "Cipla",
+        }
+        return pronunciation.get(str(symbol).upper(), str(symbol))
+
+    def speech_pct(value):
+        if value is None:
+            return "not available"
+        value = float(value)
+        direction = "plus" if value >= 0 else "minus"
+        return f"{direction} {abs(value) * 100:.1f} percent"
+
+    def speech_num(value):
+        return "not available" if value is None else f"{float(value):.1f}"
+
+    def holding_speech(items):
+        if not items:
+            return "There are no portfolio holdings."
+        return "; ".join(
+            f"{speech_symbol(item['symbol'])}, "
+            f"target weight {speech_pct(item.get('current_weight'))}"
+            for item in items
+        )
+
+    # Scene 1: previous portfolio.
+    previous = report["previous_portfolio"]
+    previous_text = portfolio_lines(previous)
+
+    scenes.append((
+        "text",
+        "Weekly Top Two portfolio review",
+        "PREVIOUS PORTFOLIO",
+        f"Previous signal date: {report['previous_signal_date']}\n"
+        f"Latest rebalance: {report['signal_date']}\n"
+        f"Scheduled execution: {report['execution_date']}\n\n"
+        f"{previous_text}",
+        BLUE,
+    ))
+
+    speech_segments.append(
+        "Welcome to the weekly Top Two portfolio review. "
+        f"The previous signal date was {report['previous_signal_date']}. "
+        f"The latest rebalance signal date is {report['signal_date']}, "
+        f"with execution scheduled for {report['execution_date']}. "
+        f"Last week's portfolio consisted of {holding_speech(previous)}."
+    )
+
+    # Scene 2: rebalance overview.
+    counts = report["transition_counts"]
+
+    scenes.append((
+        "text",
+        "This week's portfolio changes",
+        "REBALANCE ACTIONS",
+        f"SELL: {counts.get('SELL', 0)}   |   "
+        f"HOLD: {counts.get('HOLD', 0)}   |   "
+        f"BUY: {counts.get('BUY', 0)}\n\n"
+        "The following charts explain each action generated by the existing "
+        "weekly strategy. The video does not recalculate or alter the signals.",
+        BLUE,
+    ))
+
+    speech_segments.append(
+        "This week's rebalance contains "
+        f"{counts.get('SELL', 0)} sell actions, "
+        f"{counts.get('HOLD', 0)} hold actions, and "
+        f"{counts.get('BUY', 0)} buy actions. "
+        "The following slides explain the technical indicators "
+        "for each affected stock. These actions come from the existing "
+        "weekly quantitative strategy."
+    )
+
+    # Stock transition scenes.
+    action_order = {"SELL": 0, "HOLD": 1, "BUY": 2}
+    transitions = sorted(
+        report["transitions"],
+        key=lambda item: (
+            action_order.get(item.get("signal"), 9),
+            item.get("symbol", ""),
+        ),
+    )
+
+    for item in transitions:
+        signal = item["signal"]
+        symbol = item["symbol"]
+        metrics = item.get("metrics", {})
+
+        accent = (
+            GREEN if signal == "BUY"
+            else RED if signal == "SELL"
+            else BLUE
+        )
+
+        scenes.append(("chart", item, signal, accent))
+
+        previous_rank = item.get("previous_rank")
+        current_rank = item.get("current_rank")
+
+        rank_text = (
+            f"The previous rank was {previous_rank}. "
+            if previous_rank is not None
+            else "This stock was not held in the previous portfolio. "
+        )
+        rank_text += (
+            f"The current rank is {current_rank}. "
+            if current_rank is not None
+            else "It is no longer ranked in the current portfolio. "
+        )
+
+        speech_segments.append(
+            f"{speech_symbol(symbol)}. "
+            f"The strategy action is {signal}. "
+            f"{rank_text}"
+            f"The twenty day return is {speech_pct(metrics.get('return_20d'))}. "
+            f"The sixty day return is {speech_pct(metrics.get('return_60d'))}. "
+            f"Price versus the M A, sixty moving average is "
+            f"{speech_pct(metrics.get('price_vs_ma60'))}. "
+            f"R S I, fourteen is {speech_num(metrics.get('rsi_14d'))}. "
+            f"Annualised twenty day volatility is "
+            f"{speech_pct(metrics.get('volatility_20d'))}. "
+            f"The two hundred and fifty-two day drawdown is "
+            f"{speech_pct(metrics.get('drawdown_252d'))}."
+        )
+
+    # Scene after all transition charts: resulting portfolio.
+    current = report["current_portfolio"]
+    current_text = portfolio_lines(current)
+
+    scenes.append((
+        "text",
+        "Resulting Top Two portfolio",
+        "CURRENT PORTFOLIO",
+        f"Signal date: {report['signal_date']}\n"
+        f"Execution date: {report['execution_date']}\n\n"
+        f"{current_text}\n\n"
+        f"Technical data through: {report['market_data_as_of']}",
+        GREEN,
+    ))
+
+    speech_segments.append(
+        "The resulting portfolio for this rebalance is "
+        f"{holding_speech(current)}. "
+        f"Technical data is current through {report['market_data_as_of']}."
+    )
+
+    # Final scene: risk and methodology.
+    closing_body = (
+        "Signals are produced by the existing weekly quantitative strategy. "
+        "Technical indicators describe historical price behaviour; they are "
+        "not forecasts or guarantees. This is not personalised investment advice. "
+        "Past performance does not guarantee future results."
+    )
+
+    closing_speech = (
+        "Signals are produced by the existing weekly quantitative strategy. "
+        "Technical indicators describe historical price behaviour. "
+        "They are not forecasts or guarantees. "
+        "This is not personalised investment advice. "
+        "Past performance does not guarantee future results."
+    )
+
+    if stale_symbols or not freshness.get("is_fresh"):
+        closing_body += (
+            "\n\nWARNING: This test render contains stale or incomplete data."
+        )
+        closing_speech += (
+            " Warning. This test render contains stale or incomplete data."
+        )
+
+    scenes.append((
+        "text",
+        "Risk and methodology",
+        "IMPORTANT",
+        closing_body,
+        RED,
+    ))
+    speech_segments.append(closing_speech)
+
+    if len(scenes) != len(speech_segments):
+        raise RuntimeError(
+            f"Scene/audio mismatch: {len(scenes)} scenes, "
+            f"{len(speech_segments)} narration segments."
+        )
+
     clips = []
-    for idx, scene in enumerate(scenes):
+    audio_tail_seconds = 0.65
+
+    for idx, (scene, speech) in enumerate(zip(scenes, speech_segments)):
+        audio_key = hashlib.sha256(
+            f"{voice}::{speech}".encode("utf-8")
+        ).hexdigest()[:16]
+
+        # Audio filename is independent of video dimensions, so both
+        # landscape and portrait renders share the same narration.
+        audio = work / f"voice_{idx:02d}_{audio_key}.mp3"
+        video_only = work / f"video_{w}x{h}_{idx:02d}.mp4"
         clip = work / f"clip_{w}x{h}_{idx:02d}.mp4"
+
+        # Reuse valid narration; generate only when the cache is missing
+        # or invalid. The voice and narration text determine the cache key.
+        voice_seconds = None
+
+        if audio.exists() and audio.stat().st_size > 0:
+            try:
+                voice_seconds = duration(audio)
+                print(f"Reusing cached narration: {audio.name}")
+            except Exception:
+                print(f"Invalid cached narration; regenerating: {audio.name}")
+                audio.unlink(missing_ok=True)
+
+        if voice_seconds is None:
+            print(f"Generating narration: scene {idx + 1}/{len(scenes)}")
+            asyncio.run(make_voice(speech, audio, voice))
+            voice_seconds = duration(audio)
+
+        scene_seconds = voice_seconds + audio_tail_seconds
+
+        print(
+            f"Scene {idx + 1}/{len(scenes)}: "
+            f"voice {voice_seconds:.1f}s, "
+            f"video {scene_seconds:.1f}s"
+        )
+
+        # Render the visual scene.
         if scene[0] == "text":
+            _, title, tag, body, accent = scene
             image_path = work / f"slide_{w}x{h}_{idx:02d}.png"
-            render_text_slide(image_path, size, scene[1], scene[2], scene[3],
-                              GREEN if "BUY" in scene[1] else RED if "SELL" in scene[1] else BLUE)
-            run_ffmpeg(["-loop", "1", "-framerate", "30", "-i", str(image_path),
-                        "-t", f"{scene_seconds:.3f}", "-vf", "format=yuv420p",
-                        "-c:v", "libx264", "-preset", "veryfast", "-r", "30", str(clip)])
+            render_text_slide(image_path, size, title, tag, body, accent)
+
+            run_ffmpeg([
+                "-loop", "1", "-framerate", "30", "-i", str(image_path),
+                "-t", f"{scene_seconds:.3f}",
+                "-vf", "format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-r", "30",
+                str(video_only),
+            ])
+
         else:
-            item, signal, accent = scene[1], scene[2], scene[3]
-            series = report.get("chart_history", {}).get(item["symbol"], [])
+            _, item, signal, accent = scene
+            series = report["chart_history"].get(item["symbol"], [])
             frame_dir = work / f"frames_{w}x{h}_{idx:02d}"
             frame_dir.mkdir(parents=True, exist_ok=True)
+
             frame_count = max(12, math.ceil(scene_seconds * 12))
+
             for frame in range(frame_count):
-                p = frame_dir / f"frame_{frame:04d}.png"
-                chart_frame(p, size, item["symbol"], signal, series,
-                            (frame+1)/frame_count, item["metrics"])
-            run_ffmpeg(["-framerate", "12", "-i", str(frame_dir / "frame_%04d.png"),
-                        "-t", f"{scene_seconds:.3f}", "-vf", "fps=30,format=yuv420p",
-                        "-c:v", "libx264", "-preset", "veryfast", "-r", "30", str(clip)])
+                frame_path = frame_dir / f"frame_{frame:04d}.png"
+                chart_frame(
+                    frame_path,
+                    size,
+                    item["symbol"],
+                    signal,
+                    series,
+                    (frame + 1) / frame_count,
+                    item["metrics"],
+                )
+
+            run_ffmpeg([
+                "-framerate", "12",
+                "-i", str(frame_dir / "frame_%04d.png"),
+                "-t", f"{scene_seconds:.3f}",
+                "-vf", "fps=30,format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-r", "30",
+                str(video_only),
+            ])
+
+        # Mux this scene's own narration with its video.
+        run_ffmpeg([
+            "-i", str(video_only),
+            "-i", str(audio),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-af", f"apad=pad_dur={audio_tail_seconds}",
+            "-t", f"{scene_seconds:.3f}",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-ar", "48000",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            str(clip),
+        ])
+
         clips.append(clip)
+
+    # Concatenate complete audio/video scenes.
     concat = work / f"concat_{w}x{h}.txt"
-    concat.write_text("".join(f"file '{p.name}'\n" for p in clips), encoding="utf-8")
-    silent = work / f"silent_{w}x{h}.mp4"
-    run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(concat),
-                "-c", "copy", str(silent)])
-    run_ffmpeg(["-i", str(silent), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest",
-                "-movflags", "+faststart", str(output)])
+    concat.write_text(
+        "".join(f"file '{p.name}'\n" for p in clips),
+        encoding="utf-8",
+    )
+
+    run_ffmpeg([
+        "-f", "concat",
+        "-safe", "0",
+        "-i", str(concat),
+        "-c", "copy",
+        "-movflags", "+faststart",
+        str(output),
+    ])
+
     print(f"Rendered: {output}")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary_json", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--voice", default="en-US-AriaNeural")
+    parser.add_argument("--voice", default="en-IN-PrabhatNeural")
     parser.add_argument("--allow-stale", action="store_true",
                         help="Only for visual testing; output still carries the stale-data warning.")
     args = parser.parse_args()
