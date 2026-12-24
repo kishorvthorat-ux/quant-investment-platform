@@ -1,6 +1,8 @@
 import unittest
 
-from content_engine.weekly_summary import sort_bucket, fmt_pct
+from datetime import date
+
+from content_engine.weekly_summary import sort_bucket, fmt_pct, is_stock_fresh
 
 
 class WeeklySummaryTests(unittest.TestCase):
@@ -17,6 +19,12 @@ class WeeklySummaryTests(unittest.TestCase):
             {"symbol": "A", "previous_rank": 1},
         ]
         self.assertEqual([r["symbol"] for r in sort_bucket(rows, "SELL")], ["A", "B"])
+
+    def test_stock_freshness_requires_latest_market_date(self):
+        latest = date(2026, 12, 23)
+        self.assertTrue(is_stock_fresh({"market_data_as_of": latest}, latest))
+        self.assertFalse(is_stock_fresh({"market_data_as_of": date(2026, 12, 22)}, latest))
+        self.assertFalse(is_stock_fresh({"market_data_as_of": None}, latest))
 
     def test_percentage_formatter(self):
         self.assertEqual(fmt_pct(0.125), "+12.5%")
