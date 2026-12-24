@@ -56,7 +56,7 @@ def build_narration(report: dict[str, Any]) -> str:
     counts = report["counts"]
     parts = [
         f"Welcome to the weekly Quant Signal Brief for the week ending {report['signal_date']}. "
-        f"This report covers {report['universe_count']} stocks selected by the existing weekly model. "
+        f"This model universe contains {report['universe_count']} stocks; {report['fresh_universe_count']} have current technical data and are included in the video highlights. "
         f"The model generated {counts['BUY']} buy signals, {counts['HOLD']} hold signals, "
         f"and {counts['SELL']} sell signals."
     ]
